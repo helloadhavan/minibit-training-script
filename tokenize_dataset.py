@@ -6,6 +6,7 @@ import time
 
 import numpy as np
 from datasets import load_dataset
+from tqdm import tqdm
 from transformers import AutoTokenizer
 
 
@@ -31,15 +32,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--out-dir", default="data",
                         help="Output directory for .bin files and meta.json (default: data)")
     return parser.parse_args()
-
-
-def format_eta(seconds: float) -> str:
-    seconds = int(max(seconds, 0))
-    hours, rem = divmod(seconds, 3600)
-    minutes, secs = divmod(rem, 60)
-    if hours:
-        return f"{hours}h{minutes:02d}m{secs:02d}s"
-    return f"{minutes}m{secs:02d}s"
 
 
 def load_tokens(split: str = "train", out_dir: str = "data") -> np.memmap:
@@ -78,6 +70,14 @@ def main() -> None:
     seen_docs = 0
     start_time = time.time()
 
+    progress = tqdm(
+        total=total_target,
+        unit="tok",
+        unit_scale=True,
+        desc="Tokenizing",
+        dynamic_ncols=True,
+    )
+
     def reached_target() -> bool:
         return written_train >= args.num_tokens and written_val >= args.val_tokens
 
@@ -88,6 +88,7 @@ def main() -> None:
             return
 
         batch_ids = tokenizer(texts, add_special_tokens=False)["input_ids"]
+        new_tokens = 0
         for ids in batch_ids:
             ids.append(eos_id)  # document separator for training
             arr = np.asarray(ids, dtype=np.uint16)
@@ -97,23 +98,20 @@ def main() -> None:
                 take = min(len(arr), args.val_tokens - written_val)
                 val_file.write(arr[:take].tobytes())
                 written_val += take
+                new_tokens += take
             elif written_train < args.num_tokens:
                 take = min(len(arr), args.num_tokens - written_train)
                 train_file.write(arr[:take].tobytes())
                 written_train += take
+                new_tokens += take
 
-        done = written_train + written_val
-        elapsed = time.time() - start_time
-        rate = done / elapsed if elapsed > 0 else 0.0
-        eta = (total_target - done) / rate if rate > 0 else 0.0
-        print(
-            f"docs={seen_docs:,}  "
-            f"train={written_train:,}/{args.num_tokens:,}  "
-            f"val={written_val:,}/{args.val_tokens:,}  "
-            f"({100.0 * done / total_target:.2f}%)  "
-            f"{rate:,.0f} tok/s  ETA {format_eta(eta)}",
-            flush=True,
+        progress.set_postfix(
+            train=f"{written_train:,}",
+            val=f"{written_val:,}",
+            docs=f"{seen_docs:,}",
+            refresh=False,
         )
+        progress.update(new_tokens)
 
     interrupted = False
     try:
@@ -130,7 +128,9 @@ def main() -> None:
                 flush(buffer)
     except KeyboardInterrupt:
         interrupted = True
-        print("\nInterrupted - saving partial results ...")
+        progress.write("Interrupted - saving partial results ...")
+    finally:
+        progress.close()
 
     elapsed = time.time() - start_time
     if written_train < args.num_tokens or written_val < args.val_tokens:
@@ -158,7 +158,7 @@ def main() -> None:
     with open(meta_path, "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=2)
 
-    print(f"Done in {format_eta(elapsed)}")
+    print(f"Done in {elapsed:.1f}s")
     print(f"  train: {written_train:,} tokens -> {train_path} "
           f"({written_train * 2 / 1e9:.2f} GB)")
     print(f"  val:   {written_val:,} tokens -> {val_path} "
